@@ -200,6 +200,7 @@ table.students input[type=text]:focus { border-color: var(--accent); background:
 
 /* Documents imprimés (même rendu à l'écran et sur papier) */
 .doc { font: 11pt/1.35 var(--font-body); color: #111; }
+.doc, .doc * { font-family: Helvetica, "Helvetica Neue", Arial, sans-serif !important; } /* même police que le PDF */
 .doc-head { display: flex; justify-content: space-between; gap: 16px; border-bottom: 2px solid #111; padding-bottom: 6px; margin-bottom: 10px; }
 .doc-head h1 { font-size: 17pt; font-family: var(--font-display); }
 .doc-school { font-size: 9pt; text-transform: uppercase; letter-spacing: 0.06em; color: #444; }
@@ -624,8 +625,10 @@ function renderImprimer(v, c) {
       <div class="doc-types">${DOCS.map(d => `<label class="doc-type"><input type="radio" name="doctype" value="${d.id}" ${P.type === d.id ? 'checked' : ''}><b>${d.label}</b><span>${d.desc}</span></label>`).join('')}</div>
       <div class="print-opts">${opts[P.type]}
         <label class="field">Orientation<select id="po-orient"><option value="portrait" ${P.orient === 'portrait' ? 'selected' : ''}>Portrait</option><option value="landscape" ${P.orient === 'landscape' ? 'selected' : ''}>Paysage</option></select></label>
-        <button class="btn primary" data-action="print" style="justify-content:center;padding:11px">Imprimer</button>
-        <p class="hint" style="margin:0">Dans la fenêtre d'impression, choisis « Enregistrer en PDF » pour obtenir un fichier.</p>
+        ${isPhone() ? `<button class="btn primary" data-action="pdf" style="justify-content:center;padding:11px">Imprimer ou partager</button>
+        <p class="hint" style="margin:0">Un PDF est créé, puis le menu de partage s'ouvre : choisis <b>Imprimer</b>, ou <b>Enregistrer dans Fichiers</b>.</p>`
+        : `<button class="btn primary" data-action="print" style="justify-content:center;padding:11px">Imprimer</button>
+        <button class="btn" data-action="pdf" style="justify-content:center">Enregistrer en PDF</button>`}
       </div>
     </aside>
     <section class="preview-wrap" aria-label="Aperçu"><div class="paper ${P.orient === 'landscape' ? 'landscape' : ''}" id="paper"></div></section>
@@ -729,6 +732,140 @@ function doPrint() {
   $('#page-style').textContent = `@page { size: A4 ${S.print.orient}; margin: 12mm; }`;
   $('#print-root').innerHTML = buildDoc(c);
   window.print();
+}
+
+/* ---------- PDF fabriqué dans l'app (sans connexion, sans bibliothèque) ---------- */
+// L'aperçu est mis en page par le navigateur, puis chaque trait, fond et texte est recopié dans un PDF.
+const WIN = { '€': 128, '‚': 130, 'ƒ': 131, '„': 132, '…': 133, '†': 134, '‡': 135, 'ˆ': 136, '‰': 137, 'Š': 138, '‹': 139, 'Œ': 140, 'Ž': 142, '‘': 145, '’': 146, '“': 147, '”': 148, '•': 149, '–': 150, '—': 151, '˜': 152, '™': 153, 'š': 154, '›': 155, 'œ': 156, 'ž': 158, 'Ÿ': 159 };
+function pdfStr(t) {
+  let o = '';
+  for (const ch of t) {
+    let c = WIN[ch] ?? ch.codePointAt(0);
+    if (ch === ' ' || ch === ' ') c = 32;
+    if (c > 255 || (c >= 128 && c < 160 && !Object.values(WIN).includes(c))) c = 63;
+    const b = String.fromCharCode(c);
+    o += (b === '(' || b === ')' || b === '\\') ? '\\' + b : b;
+  }
+  return o;
+}
+function pdfColor(str) {
+  const m = String(str).match(/[\d.]+/g); if (!m || m.length < 3) return null;
+  const [r, g, b, a = 1] = m.map(Number); if (a === 0) return null;
+  return [r, g, b].map(v => (v / 255).toFixed(3)).join(' ');
+}
+function buildPDF(c) {
+  const land = S.print.orient === 'landscape';
+  const PW = land ? 841.89 : 595.28, PH = land ? 595.28 : 841.89, M = 34.02, K = 0.75; // K : points PDF par pixel
+  const host = document.createElement('div');
+  host.className = 'paper' + (land ? ' landscape' : '');
+  host.style.cssText = `position:absolute;left:-30000px;top:0;padding:0;box-shadow:none;min-height:0;width:${(PW - 2 * M) / K}px`;
+  host.innerHTML = buildDoc(c); document.body.appendChild(host);
+  const pageH = (PH - 2 * M) / K; const pages = [];
+  try {
+    for (const sec of host.querySelectorAll('.doc-page')) {
+      const o = sec.getBoundingClientRect();
+      // Sauts de page entre deux lignes de tableau
+      // L'en-tête du tableau est répété en haut des pages suivantes
+      const thead = sec.querySelector('thead'); let th0 = 0, thH = 0;
+      if (thead) { const r = thead.getBoundingClientRect(); th0 = r.top - o.top; thH = r.height; }
+      const breaks = [0]; let start = 0;
+      for (const tr of sec.querySelectorAll('tbody tr, tfoot tr')) {
+        const r = tr.getBoundingClientRect(), top = r.top - o.top, bot = r.bottom - o.top;
+        if (bot - start + (breaks.length > 1 ? thH : 0) > pageH && top > start) { start = top; breaks.push(top); }
+      }
+      const ops = breaks.map(() => []);
+      const pageOf = y => { let i = 0; while (i + 1 < breaks.length && y >= breaks[i + 1] - 0.5) i++; return i; };
+      const P = (x, y, i) => [(M + x * K).toFixed(2), (PH - M - (y - breaks[i] + (i > 0 ? thH : 0)) * K).toFixed(2)];
+      // Dessine à sa place, puis recopie en haut des pages suivantes si c'est l'en-tête du tableau
+      const place = (el, y, draw) => {
+        draw(pageOf(y), y);
+        if (thead && thead.contains(el)) for (let i = 1; i < breaks.length; i++) draw(i, y - th0 + breaks[i] - thH);
+      };
+      // Fonds et bordures
+      for (const el of sec.querySelectorAll('*')) {
+        const cs = getComputedStyle(el); if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+        const r = el.getBoundingClientRect(); if (!r.width || !r.height) continue;
+        const x = r.left - o.left;
+        place(el, r.top - o.top, (i, y) => {
+        const bg = pdfColor(cs.backgroundColor);
+        if (bg) { const [px, py] = P(x, y + r.height, i); ops[i].push(`${bg} rg ${px} ${py} ${(r.width * K).toFixed(2)} ${(r.height * K).toFixed(2)} re f`); }
+        if (el.classList.contains('appr-lines')) {
+          for (let ly = 26.46; ly < r.height; ly += 26.46) { const [a, b] = P(x, y + ly, i), [c2] = P(x + r.width, y + ly, i); ops[i].push(`0.73 0.73 0.73 RG 0.5 w ${a} ${b} m ${c2} ${b} l S`); }
+        }
+        for (const [side, x1, y1, x2, y2] of [['Top', x, y, x + r.width, y], ['Bottom', x, y + r.height, x + r.width, y + r.height], ['Left', x, y, x, y + r.height], ['Right', x + r.width, y, x + r.width, y + r.height]]) {
+          const w = parseFloat(cs['border' + side + 'Width']); if (!w || cs['border' + side + 'Style'] === 'none') continue;
+          const col = pdfColor(cs['border' + side + 'Color']); if (!col) continue;
+          const [a, b] = P(x1, y1, i), [c2, d] = P(x2, y2, i);
+          ops[i].push(`${col} RG ${(w * K).toFixed(2)} w ${a} ${b} m ${c2} ${d} l S`);
+        }
+        });
+      }
+      // Textes
+      const tw = document.createTreeWalker(sec, NodeFilter.SHOW_TEXT); const rng = document.createRange();
+      for (let n; (n = tw.nextNode());) {
+        const raw = n.nodeValue; const s0 = raw.search(/\S/); if (s0 < 0) continue;
+        const el = n.parentElement, cs = getComputedStyle(el); if (cs.display === 'none') continue;
+        const px = parseFloat(cs.fontSize), size = px * K, bold = parseInt(cs.fontWeight, 10) >= 600;
+        const col = pdfColor(cs.color) || '0 0 0', up = cs.textTransform === 'uppercase', vert = !!el.closest('th.vert');
+        rng.setStart(n, s0); rng.setEnd(n, raw.trimEnd().length);
+        const rects = [...rng.getClientRects()].filter(q => q.width);
+        let pieces = [];
+        if (rects.length === 1 || vert) pieces = [[raw.trim().replace(/\s+/g, ' '), rng.getBoundingClientRect()]];
+        else {
+          const re = /\S+/g; let m, line = null;
+          while ((m = re.exec(raw))) {
+            rng.setStart(n, m.index); rng.setEnd(n, m.index + m[0].length); const q = rng.getBoundingClientRect();
+            if (line && Math.abs(q.top - line.top) < 2) line.t += ' ' + m[0];
+            else { if (line) pieces.push([line.t, line]); line = { t: m[0], left: q.left, top: q.top, width: q.width, height: q.height }; }
+          }
+          if (line) pieces.push([line.t, line]);
+        }
+        for (let [t, q] of pieces) {
+          if (up) t = t.toUpperCase();
+          const x = q.left - o.left, font = bold ? 'F2' : 'F1';
+          place(el, q.top - o.top, (i, y) => {
+          if (vert) { const [a, b] = P(x + q.width / 2 + px * 0.35, y + q.height, i); ops[i].push(`BT ${col} rg /${font} ${size.toFixed(2)} Tf 0 1 -1 0 ${a} ${b} Tm (${pdfStr(t)}) Tj ET`); }
+          else { const [a, b] = P(x, y + q.height / 2 + px * 0.35, i); ops[i].push(`BT ${col} rg /${font} ${size.toFixed(2)} Tf ${a} ${b} Td (${pdfStr(t)}) Tj ET`); }
+          });
+        }
+      }
+      ops.forEach(p => pages.push(p.join('\n')));
+    }
+  } finally { host.remove(); }
+  return pdfFile(pages, PW, PH);
+}
+function pdfFile(pages, PW, PH) {
+  const objs = []; const add = s => { objs.push(s); return objs.length; };
+  const cat = add(''), root = add('');
+  const f1 = add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  const f2 = add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
+  const kids = [];
+  for (const content of pages) {
+    const st = add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+    kids.push(add(`<< /Type /Page /Parent ${root} 0 R /MediaBox [0 0 ${PW} ${PH}] /Resources << /Font << /F1 ${f1} 0 R /F2 ${f2} 0 R >> >> /Contents ${st} 0 R >>`));
+  }
+  objs[cat - 1] = `<< /Type /Catalog /Pages ${root} 0 R >>`;
+  objs[root - 1] = `<< /Type /Pages /Kids [${kids.map(k => k + ' 0 R').join(' ')}] /Count ${kids.length} >>`;
+  let out = '%PDF-1.4\n'; const offs = [];
+  objs.forEach((ob, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${ob}\nendobj\n`; });
+  const xref = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map(n => String(n).padStart(10, '0') + ' 00000 n \n').join('') + `trailer\n<< /Size ${objs.length + 1} /Root ${cat} 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  const bytes = new Uint8Array(out.length); for (let i = 0; i < out.length; i++) bytes[i] = out.charCodeAt(i) & 255;
+  return new Blob([bytes], { type: 'application/pdf' });
+}
+const isPhone = () => navigator.standalone === true || /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+async function sharePDF() {
+  const c = cls(); if (!c) return;
+  let blob; try { blob = buildPDF(c); } catch (e) { toast("Le PDF n'a pas pu être créé"); return; }
+  const base = `${DOCS.find(d => d.id === S.print.type).label} ${c.name} ${today()}`;
+  const name = base.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^\w-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') + '.pdf';
+  const file = new File([blob], name, { type: 'application/pdf' });
+  if (isPhone() && navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: base }); } catch (e) { /* partage annulé */ }
+    return;
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000); toast('PDF enregistré dans tes Téléchargements');
 }
 
 /* ---------- Réglages ---------- */
@@ -849,6 +986,7 @@ document.addEventListener('click', e => {
     case 'del-class-no': confirmDelClass = false; render(); break;
     case 'del-class-yes': S.classes = S.classes.filter(x => x.id !== c.id); S.current = S.classes[0]?.id || null; confirmDelClass = false; S.tab = S.classes.length ? 'eleves' : 'appel'; save(); render(); toast('Classe supprimée'); break;
     case 'print': doPrint(); break;
+    case 'pdf': sharePDF(); break;
     case 'range': { const [f, t] = presetRange(b.dataset.r); S.print.from = f; S.print.to = t; save(); render(); break; }
     case 'export': exportData(); break;
     case 'lock-now': lock(); break;
